@@ -410,7 +410,11 @@ ADAPTIVE_THRESHOLD_PERCENTILE = 75
 # to improve models but the broken Hurst meant it was calibrating on corrupted
 # features. Use scheduled 2-hour recal only — sufficient for synthetics.
 POST_LOSS_DEEP_RECAL = False
-CANDIDATE_DURATIONS = [1, 3, 5, 7, 10]
+# CHANGED: durations are now specified in MINUTES, not ticks. Same numeric
+# spread as before (1/3/5/7/10) but now means 1-10 minute holds instead of
+# 1-10 tick holds — a much longer horizon. Retune this list if you want the
+# original "fast scalp" feel (e.g. [1, 2, 3, 5] minutes).
+CANDIDATE_DURATIONS = [1, 3, 5, 7, 10]  # minutes
 
 # FIX v4: shrinkage strength (in pseudo-observations) applied to each
 # duration bucket's empirical win rate in monte_carlo_duration(). A bucket
@@ -651,7 +655,7 @@ class SupabaseStore:
             "barrier_sigma": notouch_entry["sigma"]               if notouch_entry else None,
             "p_no_touch":    round(notouch_entry["p_no_touch"],6) if notouch_entry else None,
             "nt_ev":         round(notouch_entry["ev"], 6)        if notouch_entry else None,
-            "dur_unit":      notouch_entry["dur_unit"]            if notouch_entry else "t",
+            "dur_unit":      notouch_entry["dur_unit"]            if notouch_entry else "m",
         }
         self._insert("bot_trade_log", row)
 
@@ -3348,7 +3352,7 @@ def autotune_gates(state):
 # ---------------------------------------------------------------------------
 # LAYER 12: MONTE CARLO DURATION SELECTOR
 # ---------------------------------------------------------------------------
-def monte_carlo_duration(prices, returns, direction, feats, candidate_durations, n_sims=MC_SIMULATIONS, models=None):
+def monte_carlo_duration(prices, returns, direction, feats, candidate_durations, n_sims=MC_SIMULATIONS, models=None, tpm=None):
     """Takes the direction already decided by the Bayesian layer (does NOT
     re-decide direction) and simulates forward paths to find which duration
     maximizes expected win probability.
@@ -3359,9 +3363,17 @@ def monte_carlo_duration(prices, returns, direction, feats, candidate_durations,
 
     When deep startup calibration has produced empirical per-duration win rates,
     those are blended with the simulation estimate (70% sim / 30% empirical) so
-    duration selection is anchored to what actually happened on this symbol."""
+    duration selection is anchored to what actually happened on this symbol.
+
+    CHANGED: candidate_durations is now in MINUTES (was ticks). `returns`/
+    `vol` are still per-TICK statistics, so each candidate is converted to an
+    equivalent tick count (dur_min * tpm) purely for the terminal-displacement
+    math below. Everything else (empirical bucket lookups, the returned best
+    duration) stays in minutes, matching CANDIDATE_DURATIONS."""
     if len(returns) < 20:
         return candidate_durations[0], 0.5
+
+    tpm = tpm if tpm and tpm > 0 else TICKS_PER_MIN_DEFAULT
 
     cond_vol = feats.get("cond_vol")
     vol = cond_vol if cond_vol and cond_vol > 0 else (np.std(returns[-50:]) if len(returns) >= 50 else np.std(returns))
@@ -3396,11 +3408,12 @@ def monte_carlo_duration(prices, returns, direction, feats, candidate_durations,
     # drift≈0 all durations produce ~50% in simulation and the empirical 30%
     # blend from deep calibration becomes the ONLY real differentiator.
     best = None
-    for dur in candidate_durations:
+    for dur in candidate_durations:      # dur is in MINUTES
+        dur_ticks = dur * tpm            # convert to ticks for the vol/drift math
         # Sample terminal displacement directly — no tick-by-tick accumulation
         terminal = np.random.normal(
-            (drift + reversion_pull) * dur,   # expected drift over dur ticks
-            vol * np.sqrt(dur),               # vol scales as sqrt(ticks)
+            (drift + reversion_pull) * dur_ticks,   # expected drift over dur_ticks
+            vol * np.sqrt(dur_ticks),               # vol scales as sqrt(ticks)
             size=n_sims
         )
         wins = np.sum(terminal > 0) if direction > 0 else np.sum(terminal < 0)
@@ -3977,7 +3990,7 @@ def explain_signal(symbol, direction, feats, p_up, confidence, duration, exp_win
     print(sep)
     print(f"  Symbol  : {symbol}   Direction : {side}")
     print(f"  p(UP)   : {p_up:.4f}   Confidence: {confidence:.4f}   Score: {score:.4f}")
-    print(f"  Duration: {duration} ticks   MC exp. win rate: {exp_win:.2%}")
+    print(f"  Duration: {duration} minutes   MC exp. win rate: {exp_win:.2%}")
     print(f"  Trust   : vol={feats['vol_trust']:.2f}  entropy={feats['entropy_trust']:.2f}  "
           f"combined={feats['vol_trust']*feats['entropy_trust']:.2f}")
     print("\n  Market regime:")
@@ -4020,7 +4033,7 @@ def log_trade_summary(symbol, direction, stakes_used, profits, sequence_won,
     print(f"\n{sep}")
     print(f"  TRADE SUMMARY  {ts}")
     print(sep)
-    print(f"  Symbol    : {symbol}   {side}   {duration} ticks")
+    print(f"  Symbol    : {symbol}   {side}   {duration} minutes")
     print(f"  Signal    : p_up={p_up:.4f}   confidence={confidence:.4f}")
     print(f"  Outcome   : {outcome}")
     print(f"  Steps used: {n_steps} / {MARTINGALE_MAX_STEPS + 1}")
@@ -4036,20 +4049,31 @@ def log_trade_summary(symbol, direction, stakes_used, profits, sequence_won,
 
 async def execute_single_step(client, state, symbol, direction, stake, step, duration=5,
                               feats=None, notouch_entry=None):
-    """Places exactly ONE trade and returns (won, profit).
+    """Places exactly ONE trade and returns (won, profit, executed).
+
+    executed=False means no contract was ever placed (blocked by the atomic
+    gate re-check or the balance floor) — the caller MUST treat this as a
+    no-op, not as a loss. executed=True means a real contract was bought and
+    settled (win or lose) via the Deriv API.
 
     notouch_entry: dict from select_best_notouch, containing barrier_rel,
     dur_val, dur_unit. When provided the contract is NOTOUCH; otherwise
     falls back to the legacy CALL/PUT path.
     """
     # ── Atomic final gate check ─────────────────────────────────────────────
+    # FIX: previously returned (False, 0.0) here — identical to a genuine
+    # trade loss — which caused the martingale recovery ladder to escalate
+    # stake on attempts that never even reached the broker. Now flagged as
+    # executed=False so callers can retry the SAME step at the SAME stake
+    # instead of burning a recovery step on a phantom loss.
     if feats is not None:
         gate_ok, n_agree, n_dis, _ = passes_layer_gate(feats, direction)
         if not gate_ok:
             print(f"[Gate/Atomic] {symbol} step={step} blocked at execution — "
-                  f"{n_agree} agree / {n_dis} disagree (gate moved between check and fire)")
+                  f"{n_agree} agree / {n_dis} disagree (gate moved between check and fire) "
+                  f"— no contract placed, not counted as a loss")
             state.trade_in_progress = False
-            return False, 0.0
+            return False, 0.0, False
 
     # FIX v4: hard balance-floor guard. Live logs showed the bot retrying a
     # buy 468 times over ~9 hours after the balance ran dry, burning the
@@ -4062,11 +4086,11 @@ async def execute_single_step(client, state, symbol, direction, stake, step, dur
                   f"recovers (this warning won't repeat).")
             state._balance_floor_warned = True
         state.trade_in_progress = False
-        return False, 0.0
+        return False, 0.0, False
     state._balance_floor_warned = False
 
     state.trade_in_progress = True
-    won, profit = False, 0.0
+    won, profit, executed = False, 0.0, False
     try:
         if notouch_entry is not None:
             # ── No Touch path ───────────────────────────────────────────────
@@ -4078,10 +4102,16 @@ async def execute_single_step(client, state, symbol, direction, stake, step, dur
                 barrier_rel=notouch_entry["barrier_rel"],
             )
         else:
-            # ── Rise/Fall fallback ──────────────────────────────────────────
+            # ── Rise/Fall fallback ────────────────────────────────────────
+            # Durations are now specified in MINUTES ("m") rather than ticks
+            # ("t") — see CANDIDATE_DURATIONS.
             contract_id = await buy_contract(
-                client, symbol, direction, int(duration), "t", stake
+                client, symbol, direction, int(duration), "m", stake
             )
+        # A contract_id means the broker actually accepted the order — from
+        # this point on the stake is genuinely at risk, so this attempt
+        # counts toward the martingale/recovery sequence.
+        executed = True
         won, profit = await wait_for_contract_result(client, contract_id)
         # Store for Supabase logging in the post-trade path
         state._last_notouch_entry = notouch_entry
@@ -4175,7 +4205,7 @@ async def execute_single_step(client, state, symbol, direction, stake, step, dur
         pass
 
     state.trade_in_progress = False
-    return won, profit
+    return won, profit, executed
 
 
 def clear_recovery(state):
@@ -4286,13 +4316,24 @@ def expanding_window_walk_forward(sd, n_folds=5, horizons=None, step=3):
     boundary on all data up to that point, then evaluated on the next unseen
     window. Returns a full report including per-fold hit rates, per-duration
     empirical win rates, per-layer correlations, and models fitted on the
-    complete dataset for live trading."""
+    complete dataset for live trading.
+
+    CHANGED: horizons (defaulting to CANDIDATE_DURATIONS) are now in MINUTES.
+    The underlying tick array is still indexed tick-by-tick, so each minute
+    horizon is converted to an equivalent tick offset via tpm for the actual
+    array lookups. per_duration_outcomes / the returned win-rate dict stay
+    keyed by the original MINUTE value so they line up with what
+    monte_carlo_duration() expects from CANDIDATE_DURATIONS."""
     if horizons is None:
         horizons = CANDIDATE_DURATIONS
 
     n_ticks = len(sd.ticks)
     if n_ticks < MIN_TICKS_FOR_FIT * 2 + 100:
         return None
+
+    tpm = _ticks_per_minute(sd)
+    horizon_ticks = {h: max(1, int(round(h * tpm))) for h in horizons}
+    max_horizon_ticks = max(horizon_ticks.values())
 
     all_ticks = list(sd.ticks)
     fold_size = (n_ticks - MIN_TICKS_FOR_FIT) // (n_folds + 1)
@@ -4306,6 +4347,7 @@ def expanding_window_walk_forward(sd, n_folds=5, horizons=None, step=3):
     all_p_ups       = []   # v3: for confidence calibration
     all_outcomes    = []   # v3: for confidence calibration
     mid_h = horizons[len(horizons) // 2]
+    mid_h_ticks = horizon_ticks[mid_h]
 
     for fold in range(n_folds):
         train_end = MIN_TICKS_FOR_FIT + fold_size * (fold + 1)
@@ -4322,7 +4364,7 @@ def expanding_window_walk_forward(sd, n_folds=5, horizons=None, step=3):
         test_ticks = all_ticks[train_end:test_end]
         hits_fold, total_fold = 0, 0
 
-        for i in range(0, len(test_ticks) - max(horizons), step):
+        for i in range(0, len(test_ticks) - max_horizon_ticks, step):
             eval_sd.add_tick(*test_ticks[i])
             feats = compute_features(eval_sd, models, {sd.symbol: eval_sd.returns()})
             if feats is None:
@@ -4334,9 +4376,10 @@ def expanding_window_walk_forward(sd, n_folds=5, horizons=None, step=3):
             current_price = test_ticks[i][1]
 
             for h in horizons:
-                if i + h >= len(test_ticks):
+                h_ticks = horizon_ticks[h]
+                if i + h_ticks >= len(test_ticks):
                     continue
-                future_price = test_ticks[i + h][1]
+                future_price = test_ticks[i + h_ticks][1]
                 actual_dir   = 1 if future_price > current_price else -1
                 won = int(predicted_dir == actual_dir)
                 if h == mid_h:
@@ -4348,8 +4391,8 @@ def expanding_window_walk_forward(sd, n_folds=5, horizons=None, step=3):
                     total_fold += 1
 
             # per-layer correlation data (mid horizon only) — all 18 layers
-            if i + mid_h < len(test_ticks):
-                actual_mid = 1 if test_ticks[i + mid_h][1] > current_price else -1
+            if i + mid_h_ticks < len(test_ticks):
+                actual_mid = 1 if test_ticks[i + mid_h_ticks][1] > current_price else -1
                 for layer, key in [
                     ("markov",    "markov_p"),    ("hmm",       "hmm_lean"),
                     ("hawkes",    "hawkes"),       ("ou",        "ou_dir"),
@@ -5026,7 +5069,7 @@ async def main():
 
                 duration_s, exp_win = monte_carlo_duration(
                     sd.prices(), sd.returns(), direction, feats, CANDIDATE_DURATIONS,
-                    models=state.model_cache.get(s)
+                    models=state.model_cache.get(s), tpm=_ticks_per_minute(sd)
                 )
                 if exp_win < MIN_EXP_WIN_RATE:
                     continue
@@ -5046,15 +5089,25 @@ async def main():
 
             print(f"[Recovery] step={state.recovery_step} | {rec_sym} "
                   f"{'CALL (Rise)' if rec_dir > 0 else 'PUT (Fall)'} | "
-                  f"dur={rec_duration}t | P(win)={exp_win_rate:.3f} | "
+                  f"dur={rec_duration}m | P(win)={exp_win_rate:.3f} | "
                   f"stake={state.recovery_stake:.2f}")
 
-            won, _ = await execute_single_step(
+            won, _, executed = await execute_single_step(
                 client, state, rec_sym, rec_dir,
                 state.recovery_stake, state.recovery_step,
                 duration=rec_duration,
                 feats=feats,
             )
+
+            if not executed:
+                # PHANTOM-TRADE FIX: gate blocked this recovery attempt before
+                # a contract was placed. No stake was risked — stay at the
+                # SAME recovery step/stake and wait for the next qualifying
+                # signal instead of escalating the martingale ladder.
+                vlog(f"[Recovery] {rec_sym} step={state.recovery_step} attempt "
+                     f"blocked pre-execution — retrying same step, no escalation")
+                await asyncio.sleep(2)
+                continue
 
             if won:
                 print(f"[Recovery] Recovered at step={state.recovery_step} "
@@ -5182,10 +5235,10 @@ async def main():
             # win probability for the resolved direction on this symbol.
             duration, exp_win = monte_carlo_duration(
                 sd.prices(), live_returns, direction, feats, CANDIDATE_DURATIONS,
-                models=state.model_cache.get(s)
+                models=state.model_cache.get(s), tpm=_ticks_per_minute(sd)
             )
             if exp_win < MIN_EXP_WIN_RATE:
-                vlog(f"[MC] {s} skipped — best duration={duration}t "
+                vlog(f"[MC] {s} skipped — best duration={duration}m "
                      f"exp_win={exp_win:.3f} < floor {MIN_EXP_WIN_RATE}")
                 continue
 
@@ -5227,7 +5280,7 @@ async def main():
 
             print(f"TRADE SIGNAL | {symbol} "
                   f"{'CALL (Rise)' if direction > 0 else 'PUT (Fall)'} | "
-                  f"dur={dur_sym}t | P(win)={exp_win_sym:.3f} | "
+                  f"dur={dur_sym}m | P(win)={exp_win_sym:.3f} | "
                   f"stake={base_stake:.2f}")
 
             state.open_positions[symbol] = {
@@ -5236,7 +5289,7 @@ async def main():
                 "open_time": time.time(),
             }
 
-            won, _ = await execute_single_step(
+            won, _, executed = await execute_single_step(
                 client, state, symbol, direction, base_stake, 0,
                 duration=dur_sym,
                 feats=feats_sym,
@@ -5245,7 +5298,14 @@ async def main():
             # Remove from open positions after resolution
             state.open_positions.pop(symbol, None)
 
-            if won:
+            if not executed:
+                # PHANTOM-TRADE FIX: the atomic gate blocked this before a
+                # contract was ever placed. No stake was risked, so this is
+                # NOT a loss — do not start a recovery sequence over it.
+                # Just fall through to the next scan cycle for a fresh signal.
+                vlog(f"[Portfolio] {symbol} step=0 attempt blocked pre-execution — "
+                     f"skipping, no recovery started")
+            elif won:
                 # Clean win — record and reset sequence for this symbol
                 state.consecutive_losses[symbol] = 0
                 emit_sequence_summary(state, symbol, direction, True)
